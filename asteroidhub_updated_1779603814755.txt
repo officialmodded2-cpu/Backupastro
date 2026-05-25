@@ -1,0 +1,991 @@
+-- ☄️ ASTEROID HUB v1.7
+
+do
+    local t = 0
+    while not game:IsLoaded() and t < 15 do
+        task.wait(0.5)
+        t += 0.5
+    end
+end
+
+-------------------------------------------------
+-- LOAD UI
+-------------------------------------------------
+
+print("[AsteroidHub] Starting load...")
+
+local function notify(msg)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", {
+            Title = "AsteroidHub", Text = msg, Duration = 10
+        })
+    end)
+    warn("[AsteroidHub] " .. msg)
+    print("[AsteroidHub] " .. msg)
+end
+
+local base = 'https://raw.githubusercontent.com/mspaint-cc/obsidian/main/'
+local Library, ThemeManager, SaveManager
+
+local ok, err = pcall(function()
+    print("[AsteroidHub] Fetching Library.lua...")
+    Library      = loadstring(game:HttpGet(base .. 'Library.lua'))()
+    print("[AsteroidHub] Library loaded. Fetching ThemeManager...")
+    ThemeManager = loadstring(game:HttpGet(base .. 'addons/ThemeManager.lua'))()
+    print("[AsteroidHub] ThemeManager loaded. Fetching SaveManager...")
+    SaveManager  = loadstring(game:HttpGet(base .. 'addons/SaveManager.lua'))()
+    print("[AsteroidHub] All modules loaded.")
+end)
+
+if not ok or not Library then
+    notify("UI failed to load: " .. tostring(err))
+    return
+end
+
+print("[AsteroidHub] Creating window...")
+
+local Window = Library:CreateWindow({
+    Title    = 'Asteroid Hub ☄️',
+    Center   = true,
+    AutoShow = true,
+})
+
+-------------------------------------------------
+-- SERVICES
+-------------------------------------------------
+
+local rs             = game:GetService("ReplicatedStorage")
+local players        = game:GetService("Players")
+local RunService     = game:GetService("RunService")
+local lplr           = players.LocalPlayer
+local camera         = workspace.CurrentCamera
+
+local activeTarget = nil
+
+-------------------------------------------------
+-- MODULES (nil-guarded)
+-------------------------------------------------
+
+local enums, fighter, Items
+
+local ok1, r1 = pcall(function() return require(rs.Modules.EnumLibrary) end)
+if ok1 then enums = r1 else warn("[AsteroidHub] EnumLibrary load failed: " .. tostring(r1)) end
+
+local ok2, r2 = pcall(function() return require(lplr.PlayerScripts.Controllers.FighterController) end)
+if ok2 then fighter = r2 else warn("[AsteroidHub] FighterController load failed: " .. tostring(r2)) end
+
+local ok3, r3 = pcall(function() return require(rs.Modules.ItemLibrary).Items end)
+if ok3 then Items = r3 else warn("[AsteroidHub] ItemLibrary load failed: " .. tostring(r3)) end
+
+-------------------------------------------------
+-- TABS
+-------------------------------------------------
+
+local Tabs = {
+    Combat   = Window:AddTab("Combat"),
+    Ragebot  = Window:AddTab("Ragebot"),
+    TPacks   = Window:AddTab("TP Packs"),
+    Lock     = Window:AddTab("Lock On"),
+    Controls = Window:AddTab("Controls"),
+    Info     = Window:AddTab("Info"),
+}
+
+local CombatLeft   = Tabs.Combat:AddLeftGroupbox("Combat")
+local CombatRight  = Tabs.Combat:AddRightGroupbox("Silent Aim")
+local RagebotBox   = Tabs.Ragebot:AddLeftGroupbox("Ragebot")
+local TPacksBox    = Tabs.TPacks:AddLeftGroupbox("Teleport Packs")
+local LockBox      = Tabs.Lock:AddLeftGroupbox("Lock On")
+local ControlsBox  = Tabs.Controls:AddLeftGroupbox("Controls")
+local InfoBox      = Tabs.Info:AddLeftGroupbox("Info")
+
+-------------------------------------------------
+-- SETTINGS
+-------------------------------------------------
+
+local Settings = {
+    -- Silent Aim
+    SilentAim           = false,
+    SilentPart          = "Head",       -- Head | UpperTorso | HumanoidRootPart | LowerTorso
+    SilentPrediction    = true,
+    SilentPredictFactor = 0.06,
+    SilentVisCheck      = false,
+    SilentMaxDist       = 300,
+
+    -- Human-like tap fire
+    TapFire             = false,        -- randomised human-like fire intervals
+    TapFireMin          = 0.08,         -- min seconds between shots
+    TapFireMax          = 0.18,         -- max seconds between shots
+    TapBurst            = false,        -- fire in small bursts then pause
+    TapBurstMin         = 1,            -- min shots per burst
+    TapBurstMax         = 3,            -- max shots per burst
+    TapBurstPauseMin    = 0.25,         -- min pause between bursts
+    TapBurstPauseMax    = 0.55,         -- max pause between bursts
+
+    -- Anti-Katana
+    AntiKatana          = false,
+    AntiKatanaDist      = 20,           -- trigger distance (studs)
+    AntiKatanaEscape    = "Above",      -- Above | Behind | Orbit
+
+    -- Combat
+    RapidFire           = false,
+    VisibilityCheck     = false,
+    AutoCombo           = false,
+    TeleportUnder       = false,
+
+    -- Teleport packs
+    TeleportFront       = false,
+    TeleportBehind      = false,
+    TeleportAbove       = false,
+    TeleportLeft        = false,
+    TeleportRight       = false,
+    TeleportOrbit       = false,
+
+    OrbitSpeed          = 3,
+    OrbitRadius         = 6,
+    FrontDistance       = 3,
+    BehindDistance      = 3,
+    SideDistance        = 3,
+    AboveDistance       = 8,
+    ComboSpeed          = 0.12,
+    UnderDistance       = 6,
+    FOV                 = 150,
+
+    -- Ragebot
+    Ragebot             = false,
+    RagebotMode         = "Above",
+    RagebotAutoFire     = false,
+    RagebotDistance     = 4,
+
+    -- Lock On
+    LockOn              = false,
+    LockAbove           = 6,
+    LockMaxDist         = 50,
+
+    -- Internal
+    _lockTarget         = nil,
+}
+
+-------------------------------------------------
+-- GAME STATE GUARD
+-------------------------------------------------
+
+local function isInActiveMatch()
+    local ok, result = pcall(function()
+        local state = workspace:GetAttribute("GameState")
+            or workspace:GetAttribute("State")
+            or workspace:GetAttribute("MatchState")
+        if state then
+            local s = tostring(state):lower()
+            if s == "lobby" or s == "vote" or s == "voting"
+            or s == "waiting" or s == "idle" then return false end
+            return true
+        end
+        local stateVal = workspace:FindFirstChild("GameState")
+            or rs:FindFirstChild("GameState")
+        if stateVal and stateVal:IsA("StringValue") then
+            local s = stateVal.Value:lower()
+            if s == "lobby" or s == "vote" or s == "voting" or s == "waiting" then
+                return false
+            end
+            return true
+        end
+        local inMatch = lplr:GetAttribute("InMatch")
+            or lplr:GetAttribute("IsPlaying")
+            or lplr:GetAttribute("InGame")
+        if inMatch ~= nil then return inMatch == true end
+        return true
+    end)
+    if not ok then return true end
+    return result
+end
+
+-------------------------------------------------
+-- TEAM CHECK
+-------------------------------------------------
+
+local function sameTeam(p)
+    if not lplr or not p then return false end
+    if lplr.Team and p.Team and lplr.Team == p.Team then return true end
+    local my = lplr:GetAttribute("TeamID")
+    local th = p:GetAttribute("TeamID")
+    return my and th and my == th
+end
+
+-------------------------------------------------
+-- VALID PLAYER
+-------------------------------------------------
+
+local function validPlayer(p)
+    if not p or p == lplr then return false end
+    if sameTeam(p) then return false end
+    local char = p.Character
+    if not char then return false end
+    local hum  = char:FindFirstChildOfClass("Humanoid")
+    local head = char:FindFirstChild("Head")
+    if not hum or hum.Health <= 0 then return false end
+    if not head then return false end
+    return true
+end
+
+-------------------------------------------------
+-- MELEE / KATANA DETECTION
+-- Returns true if the character has a melee-type tool equipped.
+-- Checks tool name and common melee item attributes.
+-------------------------------------------------
+
+local MELEE_KEYWORDS = {
+    "katana","sword","blade","knife","dagger","axe","hammer",
+    "fist","punch","melee","club","spear","bat","scythe","sickle"
+}
+
+local function hasMeleeEquipped(char)
+    if not char then return false end
+    local tool = char:FindFirstChildOfClass("Tool")
+    if not tool then return false end
+    local name = tool.Name:lower()
+    for _, kw in ipairs(MELEE_KEYWORDS) do
+        if name:find(kw) then return true end
+    end
+    -- Secondary: check if tool has no ammo-related value (pure melee)
+    local handle = tool:FindFirstChild("Handle")
+    if handle then
+        -- If the tool has zero range or a melee tag attribute
+        local isMelee = tool:GetAttribute("IsMelee")
+            or tool:GetAttribute("Melee")
+            or tool:GetAttribute("MeleeWeapon")
+        if isMelee then return true end
+    end
+    return false
+end
+
+-------------------------------------------------
+-- TARGET SYSTEM
+-------------------------------------------------
+
+local BODY_PARTS = {"Head", "UpperTorso", "HumanoidRootPart", "LowerTorso", "Torso"}
+
+local function getPartOnChar(char, partName)
+    if not char then return nil end
+    local p = char:FindFirstChild(partName)
+    if p and p:IsA("BasePart") then return p end
+    for _, fallback in ipairs(BODY_PARTS) do
+        local fp = char:FindFirstChild(fallback)
+        if fp and fp:IsA("BasePart") then return fp end
+    end
+    return nil
+end
+
+-- Returns nearest valid enemy's chosen body part within maxDist.
+-- skipMelee: if true, skips enemies holding melee weapons (for silent aim).
+local function getTarget(maxDist, partName, skipMelee)
+    maxDist  = maxDist  or Settings.FOV
+    partName = partName or "Head"
+
+    local char = lplr.Character
+    if not char then return nil end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root then return nil end
+
+    local best, bestDist = nil, maxDist
+
+    for _, p in ipairs(players:GetPlayers()) do
+        if validPlayer(p) then
+            local pChar = p.Character
+            if pChar then
+                local hrp = pChar:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    if skipMelee and hasMeleeEquipped(pChar) then
+                        -- skip melee users when requested
+                    else
+                        local d = (root.Position - hrp.Position).Magnitude
+                        if d < bestDist then
+                            bestDist = d
+                            best     = pChar
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not best then return nil end
+    return getPartOnChar(best, partName)
+end
+
+-- Returns nearest enemy character (for lock-on / ragebot / anti-katana)
+local function getNearestCharacter(maxDist)
+    maxDist = maxDist or Settings.LockMaxDist
+    local char = lplr.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    local nearest, shortest = nil, maxDist
+
+    for _, plr in pairs(players:GetPlayers()) do
+        if plr ~= lplr and plr.Character then
+            local root = plr.Character:FindFirstChild("HumanoidRootPart")
+            local hum  = plr.Character:FindFirstChild("Humanoid")
+            if root and hum and hum.Health > 0 then
+                local d = (hrp.Position - root.Position).Magnitude
+                if d < shortest then
+                    shortest = d
+                    nearest  = plr.Character
+                end
+            end
+        end
+    end
+
+    return nearest
+end
+
+-------------------------------------------------
+-- VISIBILITY CHECK
+-------------------------------------------------
+
+local params = RaycastParams.new()
+params.FilterType  = Enum.RaycastFilterType.Exclude
+params.IgnoreWater = true
+
+local function visible(t)
+    if not t or not t.Parent then return false end
+    if not camera then return false end
+    local ok, result = pcall(function()
+        params.FilterDescendantsInstances = {lplr.Character}
+        return workspace:Raycast(
+            camera.CFrame.Position,
+            t.Position - camera.CFrame.Position,
+            params
+        )
+    end)
+    if not ok or not result then return false end
+    return result.Instance and result.Instance:IsDescendantOf(t.Parent)
+end
+
+-------------------------------------------------
+-- AIM DATA BUILDER (PREDICTIVE)
+-- Silent aim works by sending the camera's real POSITION as the fire
+-- origin (so the server sees a legitimate source), but building the
+-- direction toward the enemy part — redirecting the bullet with zero
+-- camera movement on the client.
+-------------------------------------------------
+
+local function buildData(pos, target, predictFactor)
+    if not target or not target.Parent then return nil end
+    predictFactor = predictFactor or 0.04
+    local vel       = target.AssemblyLinearVelocity or Vector3.zero
+    local predicted = target.Position + (vel * predictFactor)
+    local look      = CFrame.lookAt(pos, predicted)
+    local x, y, z  = look:ToOrientation()
+    local e = {
+        [utf8.char(0)] = pos.X,
+        [utf8.char(1)] = pos.Y,
+        [utf8.char(2)] = pos.Z,
+        [utf8.char(3)] = x,
+        [utf8.char(4)] = y,
+        [utf8.char(5)] = z,
+    }
+    return {
+        [utf8.char(1)] = {
+            [utf8.char(0)] = e,
+            [utf8.char(1)] = e,
+            [utf8.char(2)] = target,
+        }
+    }
+end
+
+-------------------------------------------------
+-- SAFE REMOTE FETCH
+-------------------------------------------------
+
+local function getRemote(...)
+    local path = {...}
+    local ok, result = pcall(function()
+        local node = rs
+        for _, key in ipairs(path) do node = node[key] end
+        return node
+    end)
+    if ok and result then return result end
+    return nil
+end
+
+-------------------------------------------------
+-- HUMAN-LIKE RANDOM HELPER
+-------------------------------------------------
+
+local function randBetween(a, b)
+    return a + math.random() * (b - a)
+end
+
+
+-------------------------------------------------
+-- SILENT AIM FIRE FUNCTION
+-- Fires at the target using the real camera position as origin.
+-- Camera is never touched — completely invisible to other players.
+-------------------------------------------------
+
+local function silentFire(targetPart)
+    if not fighter then return false end
+    local ok, err = pcall(function()
+        local f = fighter.LocalFighter
+        if not f then return end
+        local i = f.EquippedItem
+        if not i or not i.Info then return end
+        local ammo = i:Get("Ammo")
+        if not ammo or ammo <= 0 then return end
+
+        if Settings.RapidFire and Items then
+            for _, d in pairs(Items) do
+                if typeof(d) == "table" and d.ShootCooldown then
+                    d.ShootCooldown = 0.01
+                end
+            end
+        end
+
+        local oid = i:Get("ObjectID")
+        if not oid then return end
+        if not enums then return end
+        local se = enums:ToEnum("StartShooting")
+        if not se then return end
+        local useItemRemote = getRemote("Remotes", "Replication", "Fighter", "UseItem")
+        if not useItemRemote then return end
+
+        -- Real camera position as fire origin (legitimate to server)
+        -- Direction redirected silently toward enemy part
+        local predictFactor = Settings.SilentPrediction and Settings.SilentPredictFactor or 0
+        local data = buildData(camera.CFrame.Position, targetPart, predictFactor)
+        if not data then return end
+
+        useItemRemote:FireServer(oid, se, data, nil)
+    end)
+    if not ok then warn("[AsteroidHub] SilentFire error: " .. tostring(err)) end
+    return ok
+end
+
+-------------------------------------------------
+-- SILENT AIM MAIN LOOP
+-- Human tap-fire with optional burst pattern.
+-- Anti-katana runs inside the same loop.
+-------------------------------------------------
+
+task.spawn(function()
+    local burstCount   = 0
+    local inBurstPause = false
+
+    while true do
+        -- Dynamic wait: tap fire uses random delay, otherwise fixed fast loop
+        local waitTime
+        if Settings.TapFire then
+            waitTime = randBetween(Settings.TapFireMin, Settings.TapFireMax)
+        else
+            waitTime = 0.05
+        end
+        task.wait(waitTime)
+
+        -- ── ANTI-KATANA ──────────────────────────────────────────────────
+        if Settings.AntiKatana then
+            local ok, err = pcall(function()
+                local char = lplr.Character
+                if not char then return end
+                local hrp = char:FindFirstChild("HumanoidRootPart")
+                if not hrp then return end
+
+                for _, plr in ipairs(players:GetPlayers()) do
+                    if plr ~= lplr and plr.Character then
+                        local enemyHRP = plr.Character:FindFirstChild("HumanoidRootPart")
+                        local hum      = plr.Character:FindFirstChildOfClass("Humanoid")
+                        if enemyHRP and hum and hum.Health > 0 then
+                            local dist = (hrp.Position - enemyHRP.Position).Magnitude
+                            if dist <= Settings.AntiKatanaDist and hasMeleeEquipped(plr.Character) then
+                                local mode = Settings.AntiKatanaEscape
+                                if mode == "Above" then
+                                    hrp.CFrame = CFrame.new(
+                                        enemyHRP.Position + Vector3.new(0, Settings.AboveDistance + 4, 0),
+                                        enemyHRP.Position
+                                    )
+                                elseif mode == "Behind" then
+                                    hrp.CFrame = enemyHRP.CFrame * CFrame.new(0, 2, Settings.BehindDistance + 6)
+                                elseif mode == "Orbit" then
+                                    -- Jump to a random orbit angle away from them
+                                    local angle = math.random() * math.pi * 2
+                                    local r     = Settings.AntiKatanaDist + 5
+                                    local pos   = enemyHRP.Position + Vector3.new(
+                                        math.cos(angle) * r, 3, math.sin(angle) * r
+                                    )
+                                    hrp.CFrame = CFrame.new(pos, enemyHRP.Position)
+                                end
+                                break -- escape from first melee threat found
+                            end
+                        end
+                    end
+                end
+            end)
+            if not ok then warn("[AsteroidHub] AntiKatana error: " .. tostring(err)) end
+        end
+
+        -- ── SILENT AIM FIRE ───────────────────────────────────────────────
+        if not Settings.SilentAim then
+            burstCount   = 0
+            inBurstPause = false
+            continue
+        end
+
+        -- Burst pause logic
+        if Settings.TapBurst and inBurstPause then
+            task.wait(randBetween(Settings.TapBurstPauseMin, Settings.TapBurstPauseMax))
+            inBurstPause = false
+            burstCount   = 0
+            continue
+        end
+
+        local targetPart = getTarget(Settings.SilentMaxDist, Settings.SilentPart, false)
+        if not targetPart or not targetPart.Parent then
+            burstCount   = 0
+            inBurstPause = false
+            continue
+        end
+
+        if Settings.SilentVisCheck and not visible(targetPart) then continue end
+
+        silentFire(targetPart)
+
+        -- Track burst count
+        if Settings.TapBurst then
+            burstCount += 1
+            local maxShots = math.random(Settings.TapBurstMin, Settings.TapBurstMax)
+            if burstCount >= maxShots then
+                inBurstPause = true
+            end
+        end
+    end
+end)
+
+-------------------------------------------------
+-- ANTI-KATANA REALTIME LOOP (frame-level escape)
+-- Runs on Heartbeat for faster reaction than the fire loop.
+-------------------------------------------------
+
+RunService.Heartbeat:Connect(function()
+    if not Settings.AntiKatana then return end
+
+    local ok, err = pcall(function()
+        local char = lplr.Character
+        if not char then return end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+
+        for _, plr in ipairs(players:GetPlayers()) do
+            if plr ~= lplr and plr.Character then
+                local enemyHRP = plr.Character:FindFirstChild("HumanoidRootPart")
+                local hum      = plr.Character:FindFirstChildOfClass("Humanoid")
+                if enemyHRP and hum and hum.Health > 0 then
+                    local dist = (hrp.Position - enemyHRP.Position).Magnitude
+                    -- Tighter realtime threshold (half of user setting) for instant escape
+                    if dist <= (Settings.AntiKatanaDist * 0.5) and hasMeleeEquipped(plr.Character) then
+                        local mode = Settings.AntiKatanaEscape
+                        if mode == "Above" then
+                            hrp.CFrame = CFrame.new(
+                                enemyHRP.Position + Vector3.new(0, Settings.AboveDistance + 6, 0),
+                                enemyHRP.Position
+                            )
+                        elseif mode == "Behind" then
+                            hrp.CFrame = enemyHRP.CFrame * CFrame.new(0, 2, Settings.BehindDistance + 8)
+                        elseif mode == "Orbit" then
+                            local angle = math.random() * math.pi * 2
+                            local r     = Settings.AntiKatanaDist + 8
+                            local pos   = enemyHRP.Position + Vector3.new(
+                                math.cos(angle) * r, 3, math.sin(angle) * r
+                            )
+                            hrp.CFrame = CFrame.new(pos, enemyHRP.Position)
+                        end
+                        break
+                    end
+                end
+            end
+        end
+    end)
+
+    if not ok then warn("[AsteroidHub] AntiKatana realtime error: " .. tostring(err)) end
+end)
+
+-------------------------------------------------
+-- COMBAT TAB UI
+-------------------------------------------------
+
+CombatLeft:AddToggle("RapidFire",     { Text = "Rapid Fire",           Default = false, Callback = function(v) Settings.RapidFire      = v end })
+CombatLeft:AddToggle("VisCheck",      { Text = "Visibility Check",     Default = false, Callback = function(v) Settings.VisibilityCheck = v end })
+CombatLeft:AddToggle("AutoCombo",     { Text = "Auto Kill Combo",      Default = false, Callback = function(v) Settings.AutoCombo      = v end })
+CombatLeft:AddToggle("TeleportUnder", { Text = "Teleport Under Enemy", Default = false, Callback = function(v) Settings.TeleportUnder  = v end })
+CombatLeft:AddSlider("ComboSpeed", { Text = "Combo Speed", Default = 0.12, Min = 0.05, Max = 0.5,  Rounding = 2, Callback = function(v) Settings.ComboSpeed = v end })
+CombatLeft:AddSlider("TargetRange", { Text = "Target Range",  Default = 150,  Min = 10,   Max = 500,  Rounding = 0, Callback = function(v) Settings.FOV        = v end })
+
+-------------------------------------------------
+-- RAGEBOT TAB UI
+-------------------------------------------------
+
+RagebotBox:AddToggle("Ragebot",        { Text = "Enable Ragebot",      Default = false, Callback = function(v) Settings.Ragebot        = v end })
+RagebotBox:AddToggle("RagebotAutoFire",{ Text = "Auto Fire (Ragebot)", Default = false, Callback = function(v) Settings.RagebotAutoFire = v end })
+RagebotBox:AddDropdown("RagebotMode",  { Text = "Position", Values = {"Above","Behind","Front","Orbit"}, Default = 1, Callback = function(v) Settings.RagebotMode = v end })
+RagebotBox:AddSlider("RagebotDist",    { Text = "Ragebot Distance", Default = 4, Min = 1, Max = 15, Rounding = 1, Callback = function(v) Settings.RagebotDistance = v end })
+
+-------------------------------------------------
+-- TP PACKS TAB
+-------------------------------------------------
+
+TPacksBox:AddToggle("TpFront",  { Text = "Teleport Front",  Default = false, Callback = function(v) Settings.TeleportFront  = v end })
+TPacksBox:AddToggle("TpBehind", { Text = "Teleport Behind", Default = false, Callback = function(v) Settings.TeleportBehind = v end })
+TPacksBox:AddToggle("TpAbove",  { Text = "Teleport Above",  Default = false, Callback = function(v) Settings.TeleportAbove  = v end })
+TPacksBox:AddToggle("TpLeft",   { Text = "Teleport Left",   Default = false, Callback = function(v) Settings.TeleportLeft   = v end })
+TPacksBox:AddToggle("TpRight",  { Text = "Teleport Right",  Default = false, Callback = function(v) Settings.TeleportRight  = v end })
+TPacksBox:AddToggle("TpOrbit",  { Text = "Orbit Enemy",     Default = false, Callback = function(v) Settings.TeleportOrbit  = v end })
+
+-------------------------------------------------
+-- LOCK ON TAB UI
+-------------------------------------------------
+
+LockBox:AddToggle("LockOn", { Text = "Lock On", Default = false, Callback = function(v) Settings.LockOn = v if not v then Settings._lockTarget = nil end end })
+LockBox:AddSlider("LockHeight", { Text = "Lock Height Offset", Default = 6,  Min = 0,  Max = 15,  Rounding = 1, Callback = function(v) Settings.LockAbove   = v end })
+LockBox:AddSlider("LockDist",   { Text = "Lock Max Distance",  Default = 50, Min = 10, Max = 200, Rounding = 0, Callback = function(v) Settings.LockMaxDist = v end })
+
+-------------------------------------------------
+-- ORBIT ENGINE
+-------------------------------------------------
+
+local orbitTick = 0
+
+RunService.RenderStepped:Connect(function()
+    if Settings.AutoCombo then return end
+
+    local char = lplr.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    local target = getTarget(Settings.FOV, "Head")
+    if not target or not target.Parent then return end
+    local enemyHRP = target.Parent:FindFirstChild("HumanoidRootPart")
+    if not enemyHRP then return end
+
+    local ok, err = pcall(function()
+        if Settings.TeleportOrbit then
+            orbitTick += Settings.OrbitSpeed * 0.05
+            local x   = math.cos(orbitTick) * Settings.OrbitRadius
+            local z   = math.sin(orbitTick) * Settings.OrbitRadius
+            local pos = enemyHRP.Position + Vector3.new(x, 2, z)
+            hrp.CFrame = CFrame.new(pos, enemyHRP.Position)
+        elseif Settings.TeleportFront then
+            hrp.CFrame = enemyHRP.CFrame * CFrame.new(0, 0, -Settings.FrontDistance)
+        elseif Settings.TeleportBehind then
+            hrp.CFrame = enemyHRP.CFrame * CFrame.new(0, 0,  Settings.BehindDistance)
+        elseif Settings.TeleportAbove then
+            hrp.CFrame = enemyHRP.CFrame * CFrame.new(0,  Settings.AboveDistance, 0)
+        elseif Settings.TeleportLeft then
+            hrp.CFrame = enemyHRP.CFrame * CFrame.new(-Settings.SideDistance, 0, 0)
+        elseif Settings.TeleportRight then
+            hrp.CFrame = enemyHRP.CFrame * CFrame.new( Settings.SideDistance, 0, 0)
+        end
+    end)
+
+    if not ok then warn("[AsteroidHub] Orbit error: " .. tostring(err)) end
+end)
+
+-------------------------------------------------
+-- AUTO COMBO LOOP
+-------------------------------------------------
+
+local comboIndex = 1
+local lastSwitch = 0
+
+RunService.RenderStepped:Connect(function()
+    if not Settings.AutoCombo then return end
+
+    local char = lplr.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    local target = getTarget(Settings.FOV, "Head")
+    if not target or not target.Parent then return end
+    local enemyHRP = target.Parent:FindFirstChild("HumanoidRootPart")
+    if not enemyHRP then return end
+
+    local ok, err = pcall(function()
+        if os.clock() - lastSwitch > Settings.ComboSpeed then
+            comboIndex = comboIndex % 5 + 1
+            lastSwitch = os.clock()
+        end
+        local positions = {
+            enemyHRP.CFrame * CFrame.new(0,  3,                       Settings.BehindDistance),
+            enemyHRP.CFrame * CFrame.new(0,  2,                      -Settings.FrontDistance),
+            enemyHRP.CFrame * CFrame.new(0, -Settings.UnderDistance,   Settings.BehindDistance),
+            enemyHRP.CFrame * CFrame.new(0, -Settings.UnderDistance,  -Settings.FrontDistance),
+            enemyHRP.CFrame * CFrame.new(0,  Settings.AboveDistance,   0),
+        }
+        hrp.CFrame = CFrame.new(positions[comboIndex].Position, enemyHRP.Position)
+    end)
+
+    if not ok then warn("[AsteroidHub] Combo error: " .. tostring(err)) end
+end)
+
+-------------------------------------------------
+-- TELEPORT UNDER LOOP
+-------------------------------------------------
+
+RunService.Heartbeat:Connect(function()
+    if not Settings.TeleportUnder or Settings.AutoCombo then return end
+
+    local char = lplr.Character
+    if not char then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+
+    local target = getTarget(Settings.FOV, "Head")
+    if not target or not target.Parent then return end
+    local enemyHRP = target.Parent:FindFirstChild("HumanoidRootPart")
+    if not enemyHRP then return end
+
+    local ok, err = pcall(function()
+        local pos = enemyHRP.CFrame * CFrame.new(0, -Settings.UnderDistance, Settings.BehindDistance)
+        hrp.CFrame = CFrame.new(pos.Position, enemyHRP.Position)
+    end)
+
+    if not ok then warn("[AsteroidHub] TeleportUnder error: " .. tostring(err)) end
+end)
+
+-------------------------------------------------
+-- LOCK ON + RAGEBOT LOOP (instant, match-guarded)
+-------------------------------------------------
+
+local ragebotOrbit = 0
+
+RunService.RenderStepped:Connect(function()
+    -- ── LOCK ON ──
+    if Settings.LockOn then
+        if not isInActiveMatch() then return end
+
+        local char = lplr.Character
+        if not char then return end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+
+        if not Settings._lockTarget or not Settings._lockTarget.Parent then
+            Settings._lockTarget = getNearestCharacter(Settings.LockMaxDist)
+        end
+        if not Settings._lockTarget then return end
+
+        local ok, err = pcall(function()
+            local targetRoot = Settings._lockTarget:FindFirstChild("HumanoidRootPart")
+            if not targetRoot then Settings._lockTarget = nil return end
+            local goal = targetRoot.Position + Vector3.new(0, Settings.LockAbove, 0)
+            hrp.CFrame = CFrame.lookAt(goal, targetRoot.Position)
+        end)
+
+        if not ok then warn("[AsteroidHub] LockOn error: " .. tostring(err)) end
+    end
+
+    -- ── RAGEBOT POSITIONING ──
+    if Settings.Ragebot then
+        if not isInActiveMatch() then return end
+
+        local char = lplr.Character
+        if not char then return end
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+
+        local target = getTarget(Settings.FOV, "HumanoidRootPart")
+        if not target or not target.Parent then return end
+        local enemyHRP = target.Parent:FindFirstChild("HumanoidRootPart")
+        if not enemyHRP then return end
+
+        local ok, err = pcall(function()
+            local d    = Settings.RagebotDistance
+            local mode = Settings.RagebotMode
+            if mode == "Above" then
+                hrp.CFrame = CFrame.new(enemyHRP.Position + Vector3.new(0, d, 0), enemyHRP.Position)
+            elseif mode == "Behind" then
+                hrp.CFrame = enemyHRP.CFrame * CFrame.new(0, 0, d)
+            elseif mode == "Front" then
+                hrp.CFrame = enemyHRP.CFrame * CFrame.new(0, 0, -d)
+            elseif mode == "Orbit" then
+                ragebotOrbit += 0.15
+                local x   = math.cos(ragebotOrbit) * d
+                local z   = math.sin(ragebotOrbit) * d
+                hrp.CFrame = CFrame.new(
+                    enemyHRP.Position + Vector3.new(x, 2, z),
+                    enemyHRP.Position
+                )
+            end
+        end)
+
+        if not ok then warn("[AsteroidHub] Ragebot pos error: " .. tostring(err)) end
+    end
+end)
+
+-------------------------------------------------
+-- RAGEBOT AUTO FIRE LOOP
+-------------------------------------------------
+
+task.spawn(function()
+    while task.wait(0.05) do
+        if not Settings.Ragebot or not Settings.RagebotAutoFire then continue end
+        if not isInActiveMatch() then continue end
+
+        local targetPart = getTarget(Settings.FOV, Settings.SilentPart)
+        if not targetPart or not targetPart.Parent then continue end
+        if Settings.VisibilityCheck and not visible(targetPart) then continue end
+
+        silentFire(targetPart)
+    end
+end)
+
+-------------------------------------------------
+-- CONTROLS TAB
+-------------------------------------------------
+
+local function SetControl(controlType)
+    local FighterRemote = getRemote("Remotes", "Replication", "Fighter", "SetControls")
+    if not FighterRemote then warn("[AsteroidHub] SetControls remote not found") return end
+    local ok, err = pcall(function() FighterRemote:FireServer(controlType) end)
+    if ok then
+        Library:Notify({ Text = "Controls switched to " .. controlType, Duration = 3 })
+    else
+        warn("[AsteroidHub] SetControl error: " .. tostring(err))
+    end
+end
+
+ControlsBox:AddDropdown("ControlType", {
+    Text = "Control Type",
+    Values = {"Mobile", "PC", "Controller", "VR"},
+    Default = 2,
+    Callback = function(v)
+        local map = { Mobile = "Touch", PC = "MouseKeyboard", Controller = "Gamepad", VR = "VR" }
+        if map[v] then SetControl(map[v]) end
+    end
+})
+
+-------------------------------------------------
+-- INFO TAB
+-------------------------------------------------
+
+InfoBox:AddLabel("Asteroid Hub ☄️  |  v1.7")
+InfoBox:AddLabel("Developer: rblxrivalsscript")
+InfoBox:AddLabel("Setups: Silent Aim | Ragebot | Lock On")
+InfoBox:AddButton("Join Support Discord", function()
+    setclipboard("https://discord.gg/RMZPVTzZKT")
+    Library:Notify({ Text = "Discord invite copied!", Duration = 4 })
+end)
+
+-------------------------------------------------
+-- SILENT AIM BUTTON
+-------------------------------------------------
+
+CombatRight:AddButton("🎯 Enable Silent Aim", function()
+        loadstring([[
+--!native
+--!optimize 2
+if game.GameId == 6035872082 then
+        local Run = game:GetService("RunService")
+        local Players = game:GetService("Players")
+        local Workspace = game:GetService("Workspace")
+
+        local player = Players.LocalPlayer
+        local camera = Workspace.CurrentCamera
+
+        local vec = Vector2.new
+        local color = Color3.fromRGB
+        local convert = camera.WorldToViewportPoint
+        local byte = string.byte
+        local caller = checkcaller
+        local hookmetamethod = hookmetamethod
+
+        local target = nil
+        local maxDistance = 1000
+        local visibility = true
+
+        local parent = Instance.new("ScreenGui", (gethui and gethui()) or game:GetService("CoreGui"))
+        local label = Instance.new("TextLabel", parent)
+        label.Size, label.Position = UDim2.fromOffset(250, 25), UDim2.new(1, -260, 0, 10)
+        label.BackgroundTransparency, label.TextColor3 = 1, color(255, 255, 255)
+        label.Font, label.TextSize = Enum.Font.Code, 12
+        label.TextXAlignment = Enum.TextXAlignment.Right
+        label.Text = "READY"
+
+        local function bite(attr)
+                return byte(attr or "\0")
+        end
+
+        local function visible(targetPart, camPos)
+                if not visibility then return true end
+                if not targetPart or not camPos then return false end
+                if not targetPart.Parent then return false end
+                local character = targetPart.Parent
+                if not character:IsDescendantOf(workspace) then return false end
+                local direction = targetPart.Position - camPos
+                if direction.Magnitude <= 0 then return false end
+                local params = RaycastParams.new()
+                params.FilterType = Enum.RaycastFilterType.Exclude
+                params.FilterDescendantsInstances = { player.Character, character, camera }
+                params.IgnoreWater = true
+                local result
+                local success = pcall(function() result = Workspace:Raycast(camPos, direction, params) end)
+                if not success then return false end
+                if not result then return true end
+                local hit = result.Instance
+                if not hit then return true end
+                if hit:IsDescendantOf(character) then return true end
+                if hit.Transparency and hit.Transparency > 0.8 then return true end
+                return false
+        end
+
+        local function valid(plr, cam)
+                if not plr or plr == player then return false end
+                local char = plr.Character
+                if not char then return false end
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local head = char:FindFirstChild("Head")
+                if not hum or hum.Health <= 0 then return false end
+                if not head then return false end
+                if (head.Position - cam).Magnitude > maxDistance then return false end
+                local oursEnv, theirsEnv = player:GetAttribute("EnvironmentID"), plr:GetAttribute("EnvironmentID")
+                if oursEnv and theirsEnv and bite(oursEnv) ~= bite(theirsEnv) then return false end
+                local oursTeam, theirsTeam = player:GetAttribute("TeamID"), plr:GetAttribute("TeamID")
+                if oursTeam and theirsTeam and bite(oursTeam) == bite(theirsTeam) then return false end
+                return visible(head, cam)
+        end
+
+        Run.Heartbeat:Connect(function()
+                camera = Workspace.CurrentCamera
+                local cam = camera.CFrame.Position
+                local best, closest = nil, math.huge
+                local center = camera.ViewportSize / 2
+                for _, plr in Players:GetPlayers() do
+                        if valid(plr, cam) then
+                                local char = plr.Character
+                                if char and char:FindFirstChild("Head") then
+                                        local pos, on = convert(camera, char.Head.Position)
+                                        if on then
+                                                local d = (vec(pos.X, pos.Y) - center).Magnitude
+                                                if d < closest then closest = d best = plr end
+                                        end
+                                end
+                        end
+                end
+                target = best and best.Character and best.Character:FindFirstChild("Head") and best.Character.Head.Position or nil
+                label.Text = best and ("LOCKED: " .. best.Name:upper()) or "SCANNING..."
+                label.TextColor3 = best and color(0, 255, 150) or color(255, 80, 80)
+        end)
+
+        local _idx
+        _idx = hookmetamethod(game, "__index", newcclosure(function(self, idx)
+                if target and not caller() and idx == "ViewportSize" and self == camera then
+                        local pos, on = convert(self, target)
+            if on then return vec(pos.X * 2, pos.Y * 2) end
+        end
+        return _idx(self, idx)
+    end))
+end
+]])()
+    Library:Notify({ Text = "Silent Aim active!", Duration = 3 })
+end)
+
+Library:Notify({ Text = "Asteroid Hub ☄️  |  v1.7 loaded", Duration = 5 })
